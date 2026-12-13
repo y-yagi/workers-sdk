@@ -123,7 +123,14 @@ function serializeInvokeResult(result: unknown): string {
 // Used to mark HTML assets as being in the public directory so that they can be resolved from their root relative paths
 const PUBLIC_DIR_PREFIX = "/__vite_public_dir__";
 
-async function isFileWithExactPath(directory: string, pathname: string) {
+/**
+ * Whether `pathname` names a file in `directory`, matching the case of every
+ * path segment exactly.
+ *
+ * @param directory The directory to look in
+ * @param pathname The request pathname, which must already be percent-decoded
+ */
+export async function isFileWithExactPath(directory: string, pathname: string) {
 	const resolvedPath = path.join(directory, pathname);
 	try {
 		if (!(await fsp.stat(resolvedPath)).isFile()) {
@@ -394,6 +401,25 @@ export async function getDevMiniflareOptions(
 							}
 
 							return MiniflareResponse.json(null);
+						},
+					},
+					__VITE_PUBLIC_FILE_EXISTS__: {
+						type: "fetcher",
+						handler: async (request) => {
+							const { pathname } = new URL(request.url);
+							const { publicDir } = resolvedViteConfig;
+
+							// `pathname` is re-encoded by the asset worker, whereas files on
+							// disk are looked up by their decoded name
+							return MiniflareResponse.json(
+								publicDir &&
+									(await isFileWithExactPath(
+										publicDir,
+										decodeURIComponent(pathname)
+									))
+									? `${PUBLIC_DIR_PREFIX}${pathname}`
+									: null
+							);
 						},
 					},
 					__VITE_FETCH_HTML__: {

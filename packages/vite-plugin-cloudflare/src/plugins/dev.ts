@@ -16,7 +16,10 @@ import {
 	compareWorkerNameToExportTypesMaps,
 	getCurrentWorkerNameToExportTypesMap,
 } from "../export-types";
-import { getDevMiniflareOptions } from "../miniflare-options";
+import {
+	getDevMiniflareOptions,
+	isFileWithExactPath,
+} from "../miniflare-options";
 import { createRequestHandler, resolveRequestTarget } from "../request-handler";
 import { UNKNOWN_HOST } from "../shared";
 import { debuglog } from "../utils";
@@ -72,6 +75,15 @@ export async function configureDevServer(
 			}
 		});
 	}
+
+	const workerRequestHandler = createRequestHandler(async (request, req) => {
+		request.headers.set(
+			CoreHeaders.ROUTE_OVERRIDE,
+			req[kRequestType] === "asset" ? ASSET_WORKER_NAME : ROUTER_WORKER_NAME
+		);
+
+		return ctx.miniflare.dispatchFetch(request, { redirect: "manual" });
+	});
 
 	if (ctx.resolvedPluginConfig.type === "workers") {
 		debuglog("Initializing the Vite module runners");
@@ -218,24 +230,54 @@ export async function configureDevServer(
 		}
 	}
 
+	// Vite serves files in `publicDir` for every HTTP method, whereas the asset
+	// worker only serves GET and HEAD and answers other methods with a 405.
+	// Handing those requests to the workers before Vite's own middlewares run
+	// keeps dev consistent with production.
+	viteDevServer.middlewares.use(
+		function cloudflareNonGetPublicFileMiddleware(req, res, next) {
+			const { publicDir } = viteDevServer.config;
+
+			// Only origin-form targets name a file; leave anything else to the
+			// existing handlers
+			if (isGetOrHead(req.method) || !publicDir || !req.url?.startsWith("/")) {
+				next();
+				return;
+			}
+
+			isPublicFile(publicDir, req.url).then(
+				(isPublic) => {
+					if (isPublic) {
+						void workerRequestHandler(req, res, next);
+					} else {
+						next();
+					}
+				},
+				(error: unknown) => next(error)
+			);
+		}
+	);
+
 	return () => {
 		// post middleware
-		viteDevServer.middlewares.use(
-			createRequestHandler(async (request, req) => {
-				if (req[kRequestType] === "asset") {
-					request.headers.set(CoreHeaders.ROUTE_OVERRIDE, ASSET_WORKER_NAME);
-
-					return ctx.miniflare.dispatchFetch(request, {
-						redirect: "manual",
-					});
-				} else {
-					request.headers.set(CoreHeaders.ROUTE_OVERRIDE, ROUTER_WORKER_NAME);
-
-					return ctx.miniflare.dispatchFetch(request, {
-						redirect: "manual",
-					});
-				}
-			})
-		);
+		viteDevServer.middlewares.use(workerRequestHandler);
 	};
+}
+
+function isGetOrHead(method: string | undefined) {
+	return method === undefined || method === "GET" || method === "HEAD";
+}
+
+async function isPublicFile(publicDir: string, url: string) {
+	const { pathname } = resolveRequestTarget(url, UNKNOWN_HOST);
+
+	try {
+		return await isFileWithExactPath(publicDir, decodeURIComponent(pathname));
+	} catch (error) {
+		if (error instanceof URIError) {
+			// A malformed escape cannot name a file on disk
+			return false;
+		}
+		throw error;
+	}
 }
